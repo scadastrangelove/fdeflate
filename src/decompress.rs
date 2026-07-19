@@ -45,6 +45,10 @@ pub enum DecompressionError {
     WrongChecksum,
     /// Extra input data.
     ExtraInput,
+    /// The stream exceeded the caller-configured limit on how many times the
+    /// dynamic-Huffman decoding tables may be rebuilt. See
+    /// [`Decompressor::set_max_huffman_table_rebuilds`].
+    HuffmanTableRebuildLimitExceeded,
 }
 
 struct BlockHeader {
@@ -110,6 +114,14 @@ pub struct Decompressor {
     state: State,
     checksum: Adler32,
     ignore_adler32: bool,
+
+    /// Number of times a dynamic-Huffman block header has forced a rebuild
+    /// of `compression`'s decoding tables so far in this stream.
+    huffman_table_rebuilds: usize,
+    /// Optional cap on `huffman_table_rebuilds`. `None` (the default) means
+    /// unlimited, matching this crate's behavior before this field existed.
+    /// See [`Decompressor::set_max_huffman_table_rebuilds`].
+    max_huffman_table_rebuilds: Option<usize>,
 }
 
 impl Default for Decompressor {
@@ -147,12 +159,42 @@ impl Decompressor {
             last_block: false,
             ignore_adler32: false,
             fixed_table: false,
+            huffman_table_rebuilds: 0,
+            max_huffman_table_rebuilds: None,
         }
     }
 
     /// Ignore the checksum at the end of the stream.
     pub fn ignore_adler32(&mut self) {
         self.ignore_adler32 = true;
+    }
+
+    /// Sets a limit on the number of times a dynamic-Huffman (`BTYPE=10`)
+    /// block header may force a rebuild of the decoding tables over the
+    /// lifetime of this `Decompressor`.
+    ///
+    /// Every dynamic-Huffman block header forces `Decompressor` to rebuild
+    /// its literal/length (and, if present, distance) decoding tables from
+    /// scratch — a fixed CPU cost of a few thousand table-entry writes —
+    /// regardless of how many bytes of output that block goes on to
+    /// produce. A stream consisting of a very large number of minimal
+    /// dynamic-Huffman blocks that each produce little or no output can
+    /// therefore force an amount of CPU work that scales with the number of
+    /// blocks, effectively decoupled from the compressed and decompressed
+    /// sizes of the stream. Because such a stream need not grow the output
+    /// at all, output-size-based limits such as [`decompress_to_vec_bounded`]
+    /// do not protect against it.
+    ///
+    /// By default there is no limit, which preserves this crate's existing
+    /// behavior for all current callers. Callers decompressing untrusted
+    /// input are encouraged to set a limit appropriate to their use case
+    /// (for example, derived from the maximum number of blocks a legitimate
+    /// input of the expected compressed size would plausibly contain).
+    ///
+    /// Once the limit is exceeded, [`Decompressor::read`] returns
+    /// [`DecompressionError::HuffmanTableRebuildLimitExceeded`].
+    pub fn set_max_huffman_table_rebuilds(&mut self, max_rebuilds: usize) {
+        self.max_huffman_table_rebuilds = Some(max_rebuilds);
     }
 
     /// Decompresses a chunk of data.
@@ -557,6 +599,21 @@ impl Decompressor {
         }
         for i in 288 + self.header.hdist..320 {
             self.header.code_lengths[i] = 0;
+        }
+
+        // `build_tables` below unconditionally rebuilds the full primary
+        // lit/len decoding table (see `huffman::build_table`'s
+        // `for length in 1..=primary_table_bits` doubling loop), a fixed
+        // cost per dynamic-Huffman block that is completely decoupled from
+        // how many output bytes the block produces. Enforce the
+        // caller-configured budget (if any) *before* paying that cost, so a
+        // chain of many minimal/empty dynamic blocks is rejected instead of
+        // silently burning CPU. See `set_max_huffman_table_rebuilds`.
+        self.huffman_table_rebuilds += 1;
+        if let Some(max_rebuilds) = self.max_huffman_table_rebuilds {
+            if self.huffman_table_rebuilds > max_rebuilds {
+                return Err(DecompressionError::HuffmanTableRebuildLimitExceeded);
+            }
         }
 
         self.compression
@@ -1422,5 +1479,178 @@ mod tests {
             err,
             TestDecompressionError::ProdError(DecompressionError::BadLiteralLengthHuffmanTree)
         );
+    }
+
+    /// Builds a zlib stream consisting of `n` chained minimal dynamic-Huffman
+    /// (`BTYPE=10`) blocks, each defining only an end-of-block code and
+    /// producing zero output bytes. Independently re-derived (for
+    /// `examples/poc_huffman_rebuild_dos.rs`, whose doc comment explains the
+    /// bit layout in detail) directly against this file's current
+    /// `read_block_header` / `read_code_length_codes` / `read_code_lengths`
+    /// and `huffman::build_table` implementations.
+    fn minimal_dynamic_block_chain(n: usize) -> Vec<u8> {
+        struct BitWriter {
+            out: Vec<u8>,
+            acc: u32,
+            acc_bits: u32,
+        }
+        impl BitWriter {
+            fn put(&mut self, value: u32, nbits: u32) {
+                self.acc |= value << self.acc_bits;
+                self.acc_bits += nbits;
+                while self.acc_bits >= 8 {
+                    self.out.push(self.acc as u8);
+                    self.acc >>= 8;
+                    self.acc_bits -= 8;
+                }
+            }
+            fn put1(&mut self, bit: u32) {
+                self.put(bit, 1);
+            }
+        }
+
+        const CLCL_ORDER: [u32; 19] = [
+            16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+        ];
+
+        let mut w = BitWriter {
+            out: Vec::new(),
+            acc: 0,
+            acc_bits: 0,
+        };
+        for i in 0..n {
+            let is_final = i + 1 == n;
+            w.put1(is_final as u32); // BFINAL
+            w.put1(0); // BTYPE low bit  \_ BTYPE = 0b10 (dynamic)
+            w.put1(1); // BTYPE high bit /
+            w.put(0, 5); // HLIT field -> hlit = 257
+            w.put(0, 5); // HDIST field -> hdist = 1
+            w.put(15, 4); // HCLEN field -> hclen = 19 (transmit all CL lengths)
+            for &sym in CLCL_ORDER.iter() {
+                w.put(if sym == 0 || sym == 1 { 1 } else { 0 }, 3);
+            }
+            w.put1(1); // lit/len symbol 0 (filler) has code length 1
+            for _ in 0..255 {
+                w.put1(0); // lit/len symbols 1..=255 absent (length 0)
+            }
+            w.put1(1); // lit/len symbol 256 (EOB) has code length 1
+            w.put1(0); // sole distance-alphabet slot absent (length 0)
+            w.put1(1); // compressed data: EOB codeword, ends block immediately
+        }
+        if w.acc_bits > 0 {
+            w.out.push(w.acc as u8);
+        }
+
+        let mut stream = Vec::with_capacity(w.out.len() + 6);
+        stream.push(0x78);
+        stream.push(0x9c);
+        stream.extend_from_slice(&w.out);
+        stream.extend_from_slice(&1u32.to_be_bytes()); // Adler-32 of "" is 1
+        stream
+    }
+
+    /// Drives a `Decompressor` to completion over already-fully-available
+    /// `input`, growing the output buffer as needed (mirrors
+    /// `decompress_to_vec_bounded`'s internal loop, minus the output-size
+    /// cap) so tests don't need to reason about how many `read()` calls a
+    /// given input happens to require.
+    fn read_to_end(
+        decoder: &mut Decompressor,
+        input: &[u8],
+    ) -> Result<Vec<u8>, DecompressionError> {
+        let mut output = vec![0u8; 1024];
+        let mut input_index = 0;
+        let mut output_index = 0;
+        loop {
+            let (consumed, produced) =
+                decoder.read(&input[input_index..], &mut output, output_index)?;
+            input_index += consumed;
+            output_index += produced;
+            if decoder.is_done() {
+                break;
+            } else if output_index == output.len() {
+                output.resize(output_index + 32 * 1024, 0);
+            } else if input_index == input.len() {
+                panic!("insufficient input to reach a Done state");
+            }
+        }
+        output.resize(output_index, 0);
+        Ok(output)
+    }
+
+    #[test]
+    fn huffman_table_rebuild_unlimited_by_default() {
+        // Regression guard for the default (unset) case: preserves this
+        // crate's pre-existing behavior of not limiting dynamic-Huffman
+        // table rebuilds unless a caller opts in.
+        let payload = minimal_dynamic_block_chain(5_000);
+        let out = decompress_to_vec(&payload).unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn huffman_table_rebuild_limit_allows_at_budget() {
+        let payload = minimal_dynamic_block_chain(10);
+        let mut decoder = Decompressor::new();
+        decoder.set_max_huffman_table_rebuilds(10);
+        let out = read_to_end(&mut decoder, &payload).unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn huffman_table_rebuild_limit_rejects_over_budget() {
+        let payload = minimal_dynamic_block_chain(10);
+        let mut decoder = Decompressor::new();
+        decoder.set_max_huffman_table_rebuilds(9);
+        match read_to_end(&mut decoder, &payload) {
+            Err(DecompressionError::HuffmanTableRebuildLimitExceeded) => {}
+            other => panic!("expected HuffmanTableRebuildLimitExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn huffman_table_rebuild_limit_off_by_one_boundary() {
+        for n in [1usize, 2, 3, 50] {
+            // A limit of exactly `n` succeeds for a chain of `n` blocks...
+            let payload = minimal_dynamic_block_chain(n);
+            let mut decoder = Decompressor::new();
+            decoder.set_max_huffman_table_rebuilds(n);
+            assert!(
+                read_to_end(&mut decoder, &payload).is_ok(),
+                "n={n} should succeed with max_rebuilds={n}"
+            );
+
+            // ...but a limit of `n - 1` is exceeded on the last block.
+            if n > 0 {
+                let mut decoder = Decompressor::new();
+                decoder.set_max_huffman_table_rebuilds(n - 1);
+                match read_to_end(&mut decoder, &payload) {
+                    Err(DecompressionError::HuffmanTableRebuildLimitExceeded) => {}
+                    other => panic!(
+                        "n={n} max_rebuilds={} expected limit error, got {:?}",
+                        n - 1,
+                        other
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn huffman_table_rebuild_limit_does_not_affect_legitimate_data() {
+        // A generous limit must not change the result of decoding ordinary,
+        // legitimately miniz_oxide-encoded dynamic-Huffman data -- the same
+        // category of real-world data that `png` decodes for IDAT/fdAT
+        // chunks via this crate.
+        let input: Vec<u8> = (0..8000u32).map(|i| (i % 251) as u8).collect();
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&input, 6);
+
+        let baseline = decompress_to_vec(&compressed).unwrap();
+        assert_eq!(baseline, input);
+
+        let mut decoder = Decompressor::new();
+        decoder.set_max_huffman_table_rebuilds(1_000_000);
+        let limited = read_to_end(&mut decoder, &compressed).unwrap();
+        assert_eq!(limited, input);
     }
 }
